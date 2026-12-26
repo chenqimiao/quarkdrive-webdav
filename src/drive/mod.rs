@@ -1,5 +1,6 @@
 use std::cmp::min;
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc};
 use std::time::{Duration, SystemTime};
 use model::*;
@@ -42,11 +43,13 @@ const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (
 pub struct DriveConfig {
     pub api_base_url: String,
     pub cookie: Arc<DashMap<String, String>>,
+    pub cookie_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
 pub struct QuarkDrive {
     config: DriveConfig,
+    cookie_store: crate::cookie::CookieStore,
     client: ClientWithMiddleware,
     download_client: ClientWithMiddleware,
     md5_cache: Arc<DashMap<String, String>>,
@@ -137,8 +140,13 @@ impl QuarkDrive {
             .with(RetryTransientMiddleware::new_with_policy(retry_policy))
             .build();
 
+        let cookie_store = crate::cookie::CookieStore::from_map(
+            config.cookie.clone(),
+            config.cookie_file.clone(),
+        );
         let drive = Self {
             config,
+            cookie_store,
             client,
             download_client,
             md5_cache: Arc::new(DashMap::new()),
@@ -149,10 +157,7 @@ impl QuarkDrive {
     }
 
     async fn resolve_cookies(&self) -> String {
-        self.config.cookie.iter()
-            .map(|entry| format!("{}={}", entry.key(), entry.value()))
-            .collect::<Vec<_>>()
-            .join("; ")
+        self.cookie_store.format_cookie_header()
     }
 
     async fn get_request<U>(&self, url: String, header: Option<HeaderMap>) -> Result<Option<U>>
@@ -205,14 +210,17 @@ impl QuarkDrive {
                         | StatusCode::GATEWAY_TIMEOUT),
                     ) => {
                         time::sleep(Duration::from_secs(1)).await;
+                        let cookie = self.resolve_cookies().await;
                         let res = self
                             .client
                             .get(url.clone())
+                            .header("Cookie", cookie)
                             .send()
                             .await?;
                         if res.status() == StatusCode::NO_CONTENT {
                             return Ok(None);
                         }
+                        self.update_cookie_from_response(&res).await;
                         let res = res.json::<U>().await?;
                         Ok(Some(res))
                     }
@@ -222,12 +230,7 @@ impl QuarkDrive {
         }
     }
     async fn update_cookie_from_response(&self, res: &reqwest::Response) {
-        if let Some(set_cookie) = res.headers().get_all("set-cookie").iter().find_map(|v| v.to_str().ok()) {
-            if let Some(puus) = set_cookie.split(';').find(|s| s.trim().starts_with("__puus=")) {
-                let new_puus = puus.trim().to_string().replace("__puus=", "");
-                self.config.cookie.insert("__puus".to_string(), new_puus);
-            }
-        }
+        self.cookie_store.update_and_persist(res.headers()).await;
     }
     
     async fn post_request<T, U>(&self, url: String, r: &T, headers: Option<HeaderMap> ) -> Result<Option<U>>
@@ -312,15 +315,18 @@ impl QuarkDrive {
                         | StatusCode::GATEWAY_TIMEOUT),
                     ) => {
                         time::sleep(Duration::from_secs(2)).await;
+                        let cookie = self.resolve_cookies().await;
                         let res = self
                             .client
                             .post(url)
+                            .header("Cookie", cookie)
                             .send()
                             .await?
                             .error_for_status()?;
                         if res.status() == StatusCode::NO_CONTENT {
                             return Ok(None);
                         }
+                        self.update_cookie_from_response(&res).await;
                         let res = res.json::<U>().await?;
                         Ok(Some(res))
                     }
@@ -554,6 +560,34 @@ impl QuarkDrive {
             res.data.use_capacity,
             res.data.total_capacity,
         ))
+    }
+
+    /// 触发夸克网页端接口以滑动续期 Cookie（如 `__puus`）并检查登录态是否有效。
+    pub async fn keep_alive(&self) -> Result<()> {
+        let cookie = self.resolve_cookies().await;
+        match self
+            .client
+            .get("https://pan.quark.cn/account/info?fr=pc&platform=pc")
+            .header("Cookie", cookie)
+            .send()
+            .await
+        {
+            Ok(res) if res.status().is_success() => {
+                self.update_cookie_from_response(&res).await;
+            }
+            Ok(res) => {
+                debug!(status = %res.status(), "account/info keep-alive returned non-success");
+            }
+            Err(err) => {
+                debug!(error = %err, "account/info keep-alive request failed");
+            }
+        }
+
+        let _ = self
+            .get_quota()
+            .await
+            .context("drive quota check failed during cookie keep-alive")?;
+        Ok(())
     }
 
     pub async fn up_pre(&self, file_name: &str, size: u64, pdir_fid: &str) -> Result<UpPreResponse> {
@@ -949,6 +983,7 @@ mod tests {
         let config = DriveConfig {
             api_base_url: "https://drive.quark.cn".to_string(),
             cookie,
+            cookie_file: None,
         };
         let drive = QuarkDrive::new(config).unwrap();
 
@@ -988,6 +1023,7 @@ mod tests {
         let config = DriveConfig {
             api_base_url: "https://drive.quark.cn".to_string(),
             cookie: cookie,
+            cookie_file: None,
         };
         let drive = QuarkDrive::new(config).unwrap();
         let (files, _total) = drive.get_files_by_pdir_fid("0", 1, 50).await.unwrap();
@@ -1021,6 +1057,7 @@ mod tests {
         let config = DriveConfig {
             api_base_url: "https://drive.quark.cn".to_string(),
             cookie,
+            cookie_file: None,
         };
         QuarkDrive::new(config).unwrap()
     }
@@ -1036,6 +1073,7 @@ mod tests {
         let config = DriveConfig {
             api_base_url: "https://drive.quark.cn".to_string(),
             cookie,
+            cookie_file: None,
         };
         QuarkDrive::new(config).unwrap()
     }
