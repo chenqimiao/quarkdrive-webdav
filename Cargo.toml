@@ -62,6 +62,7 @@ hex = "0.4"
 htmlescape = "0.3.1"
 num_cpus = "1.17.0"
 percent-encoding = "2.3.2"
+qrcode = { version = "0.14", default-features = false }
 
 # Unix signal support
 [target.'cfg(unix)'.dependencies]
